@@ -1,8 +1,12 @@
-# バックエンドの実装とテスト
+# Trip Planner の実装とテスト
 
 [Trip Planner に戻る](../README.md) · [AWS構成図を開く](aws-architecture.pdf)
 
-コードはアプリ本体からの抜粋です。各項目を開くと、設計の判断に対応する処理を読めます。
+[並べ替え](#reorder) · [共有リンク](#share) · [予算集計](#budget) · [認証とAWS](#aws-tests)
+
+アプリ本体から、設計上の判断と、それを確かめるテストを抜粋しました。各項目を開くとコードを読めます。
+
+<a name="reorder"></a>
 
 ## 予定を並べ替えるときの競合を防ぐ
 
@@ -85,6 +89,8 @@ void noOpPreservesAllRowsButStillRejectsStaleVersionOfUnchangedItem() throws Exc
 
 </details>
 
+<a name="share"></a>
+
 ## 閲覧専用リンクで非公開メモを守る
 
 作成者用のレスポンスと共有用のレスポンスを分けました。同行者のブラウザに送るデータには、幹事の非公開メモを含めません。
@@ -94,6 +100,26 @@ void noOpPreservesAllRowsButStillRejectsStaleVersionOfUnchangedItem() throws Exc
 | 有効 | 200。予定の公開項目を返す |
 | 正しい形式だが未登録 | 404。該当する予定を表示しない |
 | 無効化済み・期限切れ・予定を削除済み | 410。予定を表示しない |
+
+<details>
+<summary>画面で見る｜幹事と同行者で何が変わるか</summary>
+
+**幹事**は予定の詳細画面から、閲覧専用リンクを発行します。
+
+![リンク発行前の幹事の管理画面](owner-share.png)
+
+**同行者**は[共有画面](shared-plan.png)で集合場所、予算、日別の予定を確認できます。編集やリンク発行の操作は表示しません。
+
+アプリ本体のReact画面に模擬APIを接続し、サンプルの京都旅行を表示しました。画面幅390pxと900pxで旅程と予算の表示を確認しました。次の2ケースもブラウザで検証しました。
+
+| 模擬APIの応答 | 画面で確認した結果 |
+| --- | --- |
+| 無効化を想定した410 | リンクが利用できない旨を表示し、旅程を表示しない |
+| 200だが非公開メモを含む | 応答形式の不一致として扱い、メモも旅程も表示しない |
+
+ここで確認したのはフロントエンドの挙動です。サーバー側のリンク無効化は下のE2Eテストで扱います。
+
+</details>
 
 <details>
 <summary>Spring Boot｜リンクの有効性を確認し、共有専用の型に変換する</summary>
@@ -158,9 +184,11 @@ await expect(viewer.getByRole('heading', { name: plan.title, exact: true })).toH
 
 </details>
 
+<a name="budget"></a>
+
 ## 未定の旅費と無料の予定を区別する
 
-2人で昼食が1人1,500円、宿泊が1室18,000円なら、小計は21,000円です。観光費が未定なら「未定1件」として別に数えます。無料なら0円の確定額として集計します。
+2人で昼食が1人1,500円、宿泊が1室18,000円なら、小計は21,000円です。陶芸体験の費用が未定なら「未定1件」として別に数えます。無料なら0円の確定額として集計します。
 
 作成者向けの一覧・詳細と共有画面で同じ集計処理を使い、画面側は表示に専念します。
 
@@ -182,6 +210,8 @@ const budgetNote = summary.unknownCostItemCount > 0 ? '金額未定の項目を�
 [表示関数](../samples/publicYen.ts) と [テスト](../samples/publicYen.test.mjs) で、未算出と0円の違いを確認できます。
 
 </details>
+
+<a name="aws-tests"></a>
 
 ## 認証とAWSの設計
 
@@ -240,5 +270,37 @@ private allowConnection(
 DBは外部に公開せず、アプリ側で接続先のホスト名と証明書を検証します。
 
 ブラウザとCloudFrontの間はHTTPS、内部ALBを通るVPC内の区間はHTTP、DB接続はTLSです。長期運用に移る場合は、内部区間の暗号化、タスクの複数配置、DBの冗長化を再検討します。
+
+</details>
+
+<details>
+<summary>AWS CDK Assertions｜DBの非公開設定とタスク起動条件を検証する</summary>
+
+CDKが生成したCloudFormationテンプレートを、AWSに接続せずに検査します。構成図では見落としやすい設定変更を検出するため、次の条件をテストに含めています。
+
+- RDSは隔離サブネットに配置し、外部公開を無効にする。保存時の暗号化を有効にし、接続にはTLSを要求する。
+- 初期構築時はECSのタスク数を0にする。接続情報を準備した後、稼働用の設定で1に切り替える。
+
+以下は本体のテストから、該当するプロパティに絞った例です。
+
+```typescript
+const stopped = templateFor('bootstrap')
+const running = templateFor('bootstrap', 'running')
+
+stopped.hasResourceProperties('AWS::RDS::DBSubnetGroup', {
+  SubnetIds: [ref('IsolatedSubnet1'), ref('IsolatedSubnet2')],
+})
+stopped.hasResourceProperties('AWS::RDS::DBInstance', {
+  PubliclyAccessible: false,
+  StorageEncrypted: true,
+})
+stopped.hasResourceProperties('AWS::RDS::DBParameterGroup', {
+  Parameters: { 'rds.force_ssl': '1' },
+})
+stopped.hasResourceProperties('AWS::ECS::Service', { DesiredCount: 0 })
+running.hasResourceProperties('AWS::ECS::Service', { DesiredCount: 1 })
+```
+
+実際の通信と認証はデプロイ後の確認項目です。CloudFront経由でのログイン、DB接続、共有リンクの発行から無効化までをAWS上で確認する予定です。
 
 </details>
